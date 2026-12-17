@@ -8,8 +8,33 @@ name: Find Android skills
 
 on:
   workflow_dispatch:        # adds the "Run workflow" button
+    inputs:
+      max_repos:
+        description: "Maximum candidate repositories to scan"
+        required: false
+        default: "8000"
+        type: string
+      code_minutes:
+        description: "Time budget (minutes) for GitHub code search"
+        required: false
+        default: "45"
+        type: string
+      repo_minutes:
+        description: "Time budget (minutes) for GitHub repository search"
+        required: false
+        default: "30"
+        type: string
+      max_workers:
+        description: "Parallel git scan worker threads"
+        required: false
+        default: "8"
+        type: string
   # schedule:               # remove the two # signs to also run every Monday
   #   - cron: "0 3 * * 1"
+
+concurrency:
+  group: find-android-skills
+  cancel-in-progress: false
 
 permissions:
   contents: write           # lets the run save results into this repository
@@ -34,14 +59,54 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           PRIVATE_REPOS_TOKEN: ${{ secrets.PRIVATE_REPOS_TOKEN }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
+          MAX_REPOS: ${{ inputs.max_repos || '8000' }}
+          CODE_MINUTES: ${{ inputs.code_minutes || '45' }}
+          REPO_MINUTES: ${{ inputs.repo_minutes || '30' }}
+          MAX_WORKERS: ${{ inputs.max_workers || '8' }}
+          JOB_MINUTES: "270"
         run: |
           """Android Skill Finder: collects Android AI skills from code hosts, directories and registries."""
-          import base64, collections, concurrent.futures as cf, csv, datetime, hashlib, hmac, json, os, re
-          import shutil, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+          import base64
+          import collections
+          import concurrent.futures as cf
+          import csv
+          import datetime
+          import email.utils
+          import hashlib
+          import hmac
+          import json
+          import os
+          import random
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
 
-          MAX_REPOS = int(os.environ.get("MAX_REPOS") or 8000)
-          CODE_MINUTES = int(os.environ.get("CODE_MINUTES") or 45)
+
+          def env_int(name, default, minimum=1, maximum=100_000):
+              raw = (os.environ.get(name) or "").strip()
+              try:
+                  val = int(raw) if raw else default
+              except ValueError:
+                  val = default
+              return max(minimum, min(val, maximum))
+
+
+          MAX_REPOS = env_int("MAX_REPOS", 8000, minimum=1, maximum=50_000)
+          CODE_MINUTES = env_int("CODE_MINUTES", 45, minimum=1, maximum=180)
+          REPO_MINUTES = env_int("REPO_MINUTES", 30, minimum=1, maximum=180)
+          MAX_WORKERS = env_int("MAX_WORKERS", 8, minimum=1, maximum=16)
+          JOB_MINUTES = env_int("JOB_MINUTES", 270, minimum=10, maximum=290)
+          MAX_SKILL_BYTES = 512 * 1024
+          MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+          CATALOG_MAX_BYTES = 380_000
           OUT = "results"
+          JOB_DEADLINE = time.time() + JOB_MINUTES * 60
 
           # Repositories of companies and well-known maintainers
           SEEDS = """android/skills google/skills anthropics/skills openai/skills Kotlin/kotlin-agent-skills
@@ -50,23 +115,65 @@ jobs:
           Drjacky/claude-android-ninja ceorkm/mobile-app-ui-design aldefy/compose-skill Meet-Miyani/compose-skill
           hamen/compose_skill skydoves/compose-performance-skills sickn33/antigravity-awesome-skills
           SimoneAvogadro/android-reverse-engineering-skill""".split()
+
           # Lists and plugin marketplaces whose links are followed
           LISTS = """skillmatic-ai/awesome-agent-skills heilcheng/awesome-agent-skills VoltAgent/awesome-agent-skills
           ComposioHQ/awesome-claude-skills travisvn/awesome-claude-skills rohit-554/Android-KMP-Skills-Hub
           anthropics/claude-plugins-official""".split()
-          TERMS = ["android", "jetpack compose", "kotlin", "gradle", "adb", "apk", "google play",
-                   "material 3", "wear os", "android testing", "android security", "kotlin multiplatform"]
-          REPO_QUERIES = ["topic:agent-skills android", "topic:claude-skills android", "topic:skills android",
+
+          TERMS = [
+              "android", "jetpack compose", "kotlin", "gradle", "adb", "apk", "google play",
+              "material 3", "wear os", "android testing", "android security", "kotlin multiplatform",
+          ]
+          REPO_QUERIES = [
+              "topic:agent-skills android", "topic:claude-skills android", "topic:skills android",
               "android skill in:name", "android skills in:description", "jetpack compose skill",
-              "kotlin agent skills", "android SKILL.md in:readme", "android claude skill"]
-          CODE_QUERIES = [w + " filename:SKILL.md" for w in ("android", "jetpack", "androidx", "kotlin", "adb", "apk")]
-          NOT_SEARCHED = ("Tessl and SkillsLLM (no documented public search access found), other people's private repositories "
-                          "and other companies' internal skills")
+              "kotlin agent skills", "android SKILL.md in:readme", "android claude skill",
+          ]
+          CODE_QUERIES = [
+              w + " filename:SKILL.md"
+              for w in ("android", "jetpack", "androidx", "kotlin", "adb", "apk")
+          ]
+          NOT_SEARCHED = (
+              "Tessl and SkillsLLM (no documented public search access found), "
+              "other people's private repositories and other companies' internal skills"
+          )
           HUB, PRIVATE = "Agent Skills Hub dataset", "Your private repositories"
-          SECRETS = ("GH_TOKEN", "SKILLSMP_KEY", "SKILLS_LC_KEY", "SKILLS_DIRECTORY_KEY", "SMITHERY_API_KEY",
-                     "LOBEHUB_CLIENT_ID", "LOBEHUB_CLIENT_SECRET", "GITEE_TOKEN", "PRIVATE_REPOS_TOKEN")
-          NOT_OWNERS = {"sponsors", "user-attachments", "topics", "features", "apps", "orgs", "marketplace", "settings", "collections"}
-          OFFICIAL = {"android", "google", "anthropics", "openai", "kotlin", "jetbrains", "firebase", "flutter", "expo", "googlesamples"}
+          SECRETS = (
+              "GH_TOKEN", "SKILLSMP_KEY", "SKILLS_LC_KEY", "SKILLS_DIRECTORY_KEY",
+              "SMITHERY_API_KEY", "LOBEHUB_CLIENT_ID", "LOBEHUB_CLIENT_SECRET",
+              "GITEE_TOKEN", "PRIVATE_REPOS_TOKEN",
+          )
+          NOT_OWNERS = {
+              "about", "apps", "blog", "collections", "contact", "customer-stories", "docs",
+              "enterprise", "events", "explore", "features", "gist", "issues", "join", "login",
+              "marketplace", "notifications", "orgs", "pricing", "pulls", "readme", "resources",
+              "search", "security", "settings", "signup", "site", "solutions", "sponsors",
+              "team", "topics", "trending", "user-attachments", "users",
+          }
+          OFFICIAL = {
+              "android", "google", "anthropics", "openai", "kotlin", "jetbrains",
+              "firebase", "flutter", "expo", "googlesamples",
+          }
+          WRAPPER_KEYS = ("items", "skills", "data", "results", "listings", "objects")
+
+          CORE = re.compile(
+              r"android|androidx|jetpack|\badb\b|\bapks?\b(?!\s+(?:add|del|update|upgrade|info|search|--))"
+              r"|logcat|play store|google play|wear ?os|compose multiplatform|robolectric|uiautomator|smali|jadx",
+              re.I,
+          )
+          NEAR = re.compile(
+              r"kotlin|gradle|\bmobile\b|material (?:design )?(?:3|you)|react.native|flutter",
+              re.I,
+          )
+          TOPICS = [
+              ("UI and design", r"compose|\bui\b|\bux\b|design|material|layout|animation|theme|glance|a11y|accessibility"),
+              ("Security and reverse engineering", r"secur|reverse|pentest|frida|decompil|owasp|vulnerab|smali|jadx"),
+              ("Testing and debugging", r"test|debug|logcat|crash|espresso|emulator|\badb\b|robolectric|uiautomator|junit|mockk"),
+              ("Build and release", r"gradle|build|\bagp\b|release|publish|play store|google play|signing|\br8\b|proguard"),
+              ("Performance", r"perform|recomposition|memory|startup|baseline|benchmark|profil|jank|\banr\b|leak"),
+              ("Architecture and code", r"architect|mvvm|\bmvi\b|hilt|dagger|\broom\b|coroutine|stateflow|sharedflow|\bflow\b|navigation|kotlin|migrat"),
+          ]
 
           repos = {}                             # key -> repository to scan
           listings = []                          # entries that directories show
@@ -76,6 +183,23 @@ jobs:
           errors, notes, blocked = {}, [], set()
 
 
+          def is_int(value):
+              return isinstance(value, int) and not isinstance(value, bool)
+
+
+          def to_int(value):
+              if is_int(value):
+                  return value
+              if isinstance(value, str) and value.strip().isdigit():
+                  return int(value.strip())
+              return None
+
+
+          def is_official_key(key):
+              r = repos.get(key)
+              return bool(r and r["host"] == "github.com" and key.split("/")[0] in OFFICIAL)
+
+
           def problem(source, text):
               print(f"{source}: {text}", flush=True)
               errors[source] = text
@@ -83,11 +207,17 @@ jobs:
 
           def parse_repo(text):
               """Turn a link or owner/name into (key, host, path). Only four known code hosts are allowed."""
-              text = str(text).strip()
-              m = re.search(r"(?:https?://|git://|ssh://git@|git@)(?:www\.)?(github\.com|gitlab\.com|codeberg\.org|gitee\.com)[/:]([^\s?#\"'()<>\]]+)", text)
+              text = str(text).strip().strip("`'\"<>()[]")
+              m = re.search(
+                  r"(?:https?://|git://|ssh://git@|git@)(?:www\.)?"
+                  r"(github\.com|gitlab\.com|codeberg\.org|gitee\.com)[/:]([^\s?#\"'()<>\[\]`]+)",
+                  text,
+              )
               if m:
-                  host, parts = m.group(1), m.group(2).strip("/.").split("/")
-              elif re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", text):
+                  host = m.group(1).lower()
+                  raw_path = m.group(2).rstrip("/.,;:!?")
+                  parts = [p for p in raw_path.split("/") if p]
+              elif re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+", text):
                   host, parts = "github.com", text.split("/")
               else:
                   return None
@@ -110,39 +240,85 @@ jobs:
               if not parsed:
                   return None
               key, host, path = parsed
-              r = repos.setdefault(key, {"host": host, "path": path, "via": [], "stars": None,
-                                         "name": path if host == "github.com" else f"{host}/{path}"})
+              r = repos.setdefault(
+                  key,
+                  {
+                      "host": host,
+                      "path": path,
+                      "via": [],
+                      "stars": None,
+                      "name": path if host == "github.com" else f"{host}/{path}",
+                  },
+              )
               if via not in r["via"]:
                   r["via"].append(via)
                   seen[via] += 1
-              if isinstance(stars, int):
-                  r["stars"] = max(stars, r["stars"] or 0)
+              star_val = to_int(stars)
+              if star_val is not None:
+                  r["stars"] = max(star_val, r["stars"] or 0)
               return key
 
 
+          def parse_retry_wait(headers, attempt):
+              wait_secs = 0.0
+              retry_after = (headers.get("Retry-After") or "").strip()
+              if retry_after:
+                  try:
+                      wait_secs = max(wait_secs, float(retry_after))
+                  except ValueError:
+                      try:
+                          dt = email.utils.parsedate_to_datetime(retry_after)
+                          if dt.tzinfo is None:
+                              dt = dt.replace(tzinfo=datetime.timezone.utc)
+                          wait_secs = max(wait_secs, dt.timestamp() - time.time())
+                      except (TypeError, ValueError):
+                          pass
+              reset_raw = (headers.get("X-RateLimit-Reset") or "").strip()
+              if reset_raw:
+                  try:
+                      reset_val = float(reset_raw)
+                      # Distinguish Unix epoch timestamps from relative seconds
+                      delta = (reset_val - time.time()) if reset_val > 1_000_000_000 else reset_val
+                      wait_secs = max(wait_secs, delta + 1.0)
+                  except ValueError:
+                      pass
+              if wait_secs <= 0:
+                  wait_secs = 15.0 * (2 ** attempt)
+              return min(max(wait_secs, 5.0), 300.0) + random.uniform(0.5, 2.5)
+
+
           def get_json(url, source, token="", pause=0):
-              if source in blocked:
+              if source in blocked or time.time() > JOB_DEADLINE:
                   return None
-              time.sleep(pause)
-              request = urllib.request.Request(url, headers={"User-Agent": "android-skill-finder", "Accept": "application/json"})
+              if pause:
+                  time.sleep(pause)
+              headers = {"User-Agent": "android-skill-finder", "Accept": "application/json"}
+              if urllib.parse.urlsplit(url).hostname == "api.github.com":
+                  headers["X-GitHub-Api-Version"] = "2022-11-28"
+              request = urllib.request.Request(url, headers=headers)
               if token:                          # not forwarded if the site redirects elsewhere
                   request.add_unredirected_header("Authorization", "Bearer " + token)
               for attempt in range(4):
                   try:
                       with urllib.request.urlopen(request, timeout=40) as response:
-                          data = json.load(response)
+                          raw = response.read(MAX_RESPONSE_BYTES + 1)
+                          if len(raw) > MAX_RESPONSE_BYTES:
+                              problem(source, "response exceeded 20 MB limit")
+                              return None
+                          data = json.loads(raw.decode("utf-8", "replace"))
                       samples.setdefault(source, data)
                       return data
                   except urllib.error.HTTPError as e:
-                      body = e.read().decode("utf-8", "replace")[:400]
+                      body = e.read(1024).decode("utf-8", "replace")[:400]
                       if "quota" in body.lower():
                           blocked.add(source)
                           problem(source, "daily or monthly quota used up")
                           return None
                       if e.code == 429 or (e.code == 403 and "rate limit" in body.lower()):
-                          reset = int(e.headers.get("X-RateLimit-Reset") or 0) - time.time()
-                          wait = str(e.headers.get("Retry-After") or "0")
-                          time.sleep(min(max(int(wait) if wait.isdigit() else 0, reset, 30), 300))
+                          time.sleep(parse_retry_wait(e.headers, attempt))
+                          continue
+                      if e.code in (500, 502, 503, 504) and attempt < 3:
+                          time.sleep(2 * (attempt + 1) + random.uniform(0.2, 1.0))
                           continue
                       if e.code in (401, 403):
                           blocked.add(source)
@@ -162,14 +338,36 @@ jobs:
               return base + "?" + urllib.parse.urlencode(params)
 
 
+          def classify(path, info, text):
+              head = f"{path} {info.get('name', '')} {info.get('description', '')}"
+              mentions = len(re.findall(r"android", text, re.I))
+              if CORE.search(head):
+                  match = "android"
+              elif NEAR.search(head) and mentions:
+                  match = "related"
+              elif mentions >= 3:
+                  match = "mentions"
+              else:
+                  return None
+              return match, next((t for t, rx in TOPICS if re.search(rx, head, re.I)), "Other")
+
+
           def entries(node):
               """Find skill-like records in any directory reply, so small format changes do not break it."""
               if isinstance(node, list):
                   for item in node:
                       yield from entries(item)
               elif isinstance(node, dict):
-                  text = lambda *keys: next((node[k] for k in keys if isinstance(node.get(k), str) and node[k]), "")
-                  name, about = text("name", "displayName", "title", "slug"), text("description", "summary")
+                  # If this dict wraps a list of records, walk the list first so wrapper metadata isn't mistaken for a skill
+                  has_wrapper_list = any(isinstance(node.get(k), list) for k in WRAPPER_KEYS)
+                  if has_wrapper_list:
+                      for k in WRAPPER_KEYS:
+                          if isinstance(node.get(k), list):
+                              yield from entries(node[k])
+                      return
+                  text = lambda *keys: next((node[k] for k in keys if isinstance(node.get(k), str) and node[k].strip()), "")
+                  name = text("name", "displayName", "title", "slug")
+                  about = text("description", "summary")
                   repo = ""
                   for k in ("githubUrl", "sourceUrl", "repositoryUrl", "gitUrl", "repo", "repository", "source", "url"):
                       if parse_repo(node.get(k) or ""):
@@ -177,9 +375,18 @@ jobs:
                           break
                   if name and (about or repo):
                       stats = node.get("stats") if isinstance(node.get("stats"), dict) else {}
-                      number = lambda *keys: next((d[k] for k in keys for d in (node, stats) if isinstance(d.get(k), int)), None)
-                      yield {"name": name, "description": about, "repo": repo, "url": text("url", "skillUrl"),
-                             "stars": number("stars", "externalStars"), "installs": number("installs")}
+                      number = lambda *keys: next(
+                          (val for k in keys for d in (node, stats) if (val := to_int(d.get(k))) is not None),
+                          None,
+                      )
+                      yield {
+                          "name": name,
+                          "description": about,
+                          "repo": repo,
+                          "url": text("url", "skillUrl"),
+                          "stars": number("stars", "externalStars"),
+                          "installs": number("installs"),
+                      }
                   else:
                       for value in node.values():
                           yield from entries(value)
@@ -203,11 +410,17 @@ jobs:
           def paged(source, make_url, more, token="", pause=1, max_pages=10, shape=None):
               for term in TERMS:
                   for page in range(max_pages):
-                      data = get_json(make_url(term, page), source, token, pause)
-                      found = list(entries(shape(data) if shape else data)) if data else []
+                      if source in blocked or time.time() > JOB_DEADLINE:
+                          return
+                      tok = token() if callable(token) else token
+                      data = get_json(make_url(term, page), source, tok, pause)
+                      if not data:
+                          break
+                      shaped = shape(data) if shape else data
+                      found = list(entries(shaped)) if shaped else []
                       for entry in found:
                           record(entry, source)
-                      if not found or not more(data, found):
+                      if not found or not more(data, found, page):
                           break
 
 
@@ -218,20 +431,27 @@ jobs:
 
           def from_seeds_file():
               if os.path.exists("seeds.txt"):    # optional: your own links or owner/name, one per line
-                  for line in open("seeds.txt", encoding="utf-8"):
-                      add_repo(line.split("#")[0], "Your seeds.txt")
+                  with open("seeds.txt", encoding="utf-8") as f:
+                      for line in f:
+                          add_repo(line.split("#")[0], "Your seeds.txt")
 
 
           def from_lists():
               for name in LISTS:
+                  if time.time() > JOB_DEADLINE:
+                      return
                   tmp = tempfile.mkdtemp()
                   try:
                       git(["clone", "-q", "--depth", "1", f"https://github.com/{name}.git", tmp])
-                      for file in ("README.md", ".claude-plugin/marketplace.json"):
+                      for file in ("README.md", "readme.md", ".claude-plugin/marketplace.json"):
                           path = os.path.join(tmp, file)
                           if os.path.realpath(path).startswith(os.path.realpath(tmp)) and os.path.isfile(path):
-                              text = open(path, encoding="utf-8", errors="replace").read()
-                              for link in re.findall(r"https://(?:github\.com|gitlab\.com|codeberg\.org|gitee\.com)/[^\s\"'()<>\]]+", text):
+                              with open(path, encoding="utf-8", errors="replace") as f:
+                                  text = f.read()
+                              for link in re.findall(
+                                  r"https?://(?:github\.com|gitlab\.com|codeberg\.org|gitee\.com)/[^\s\"'()<>\[\]`]+",
+                                  text,
+                              ):
                                   add_repo(link, "Awesome lists and marketplaces")
                   except (subprocess.SubprocessError, OSError):
                       problem("Awesome lists and marketplaces", f"could not read {name}")
@@ -240,23 +460,39 @@ jobs:
 
 
           def from_skills_sh():
-              paged("skills.sh", lambda t, p: url_with("https://skills.sh/api/search", q=t, limit=100),
-                    lambda d, f: False)
+              paged(
+                  "skills.sh",
+                  lambda t, p: url_with("https://skills.sh/api/search", q=t, limit=100),
+                  lambda d, f, p: False,
+              )
 
 
           def from_skillsmp():                   # without a key: 50 searches a day, 10 a minute
-              paged("SkillsMP", lambda t, p: url_with("https://skillsmp.com/api/v1/skills/search", q=t, limit=50, page=p + 1),
-                    lambda d, f: len(f) >= 50, os.environ.get("SKILLSMP_KEY", ""), pause=6.5, max_pages=4)
+              key = os.environ.get("SKILLSMP_KEY", "")
+              paged(
+                  "SkillsMP",
+                  lambda t, p: url_with("https://skillsmp.com/api/v1/skills/search", q=t, limit=50, page=p + 1),
+                  lambda d, f, p: len(f) >= 50,
+                  key,
+                  pause=1 if key else 6.5,
+                  max_pages=4,
+              )
 
 
           def from_claude_plugins():
-              paged("claude-plugins.dev", lambda t, p: url_with("https://api.claude-plugins.dev/api/skills/search", q=t, limit=100, offset=p * 100),
-                    lambda d, f: len(f) >= 100)
+              paged(
+                  "claude-plugins.dev",
+                  lambda t, p: url_with("https://api.claude-plugins.dev/api/skills/search", q=t, limit=100, offset=p * 100),
+                  lambda d, f, p: len(f) >= 100,
+              )
 
 
           def from_skillselion():
-              paged("Skillselion", lambda t, p: url_with("https://skillselion.com/api/v1/listings", q=t, type="skill", limit=500, offset=p * 500),
-                    lambda d, f: bool(d.get("hasMore")))
+              paged(
+                  "Skillselion",
+                  lambda t, p: url_with("https://skillselion.com/api/v1/listings", q=t, type="skill", limit=500, offset=p * 500),
+                  lambda d, f, p: isinstance(d, dict) and bool(d.get("hasMore")),
+              )
 
 
           def from_skills_lc():
@@ -264,52 +500,95 @@ jobs:
               if not key:
                   status["skills.lc"] = "skipped: needs a free key (secret SKILLS_LC_KEY)"
                   return
-              paged("skills.lc", lambda t, p: url_with("https://skills.lc/api/v1/skills/search", q=t, limit=100, page=p + 1),
-                    lambda d, f: len(f) >= 100, key)
+              paged(
+                  "skills.lc",
+                  lambda t, p: url_with("https://skills.lc/api/v1/skills/search", q=t, limit=100, page=p + 1),
+                  lambda d, f, p: len(f) >= 100,
+                  key,
+              )
 
 
           def from_clawhub():
               """ClawHub stores skills itself, so read its whole public catalog and filter here."""
               def take(items):
                   for item in items:
+                      if not isinstance(item, dict):
+                          continue
                       owner = item.get("ownerHandle") or (item.get("owner") or {}).get("handle")
-                      if owner and item.get("slug"):
-                          link = f"https://clawhub.ai/{urllib.parse.quote(owner)}/skills/{urllib.parse.quote(item['slug'])}"
-                          for entry in entries(dict(item, url=link, name=item.get("displayName") or item["slug"],
-                                                    description=item.get("summary") or item.get("displayName") or "")):
+                      slug = item.get("slug")
+                      if owner and slug:
+                          link = f"https://clawhub.ai/{urllib.parse.quote(str(owner))}/skills/{urllib.parse.quote(str(slug))}"
+                          shaped = dict(
+                              item,
+                              url=link,
+                              name=item.get("displayName") or slug,
+                              description=item.get("summary") or item.get("displayName") or "",
+                          )
+                          for entry in entries(shaped):
                               record(entry, "ClawHub", link)
-              cursor, deadline = "", time.time() + 15 * 60
-              while time.time() < deadline:
+
+              cursor, deadline = "", min(time.time() + 15 * 60, JOB_DEADLINE)
+              while time.time() < deadline and "ClawHub" not in blocked:
                   params = {"limit": 200, "nonSuspiciousOnly": "true"}
                   if cursor:
                       params["cursor"] = cursor
                   data = get_json(url_with("https://clawhub.ai/api/v1/skills", **params), "ClawHub", pause=0.2)
-                  if not data:
+                  if not isinstance(data, dict):
                       break
                   take(data.get("items") or [])
                   cursor = data.get("nextCursor")
                   if not cursor:
                       break
               else:
-                  problem("ClawHub", "stopped after 15 minutes")
+                  if "ClawHub" not in blocked and cursor:
+                      problem("ClawHub", "stopped after 15 minutes")
               for term in TERMS:
-                  data = get_json(url_with("https://clawhub.ai/api/v1/search", q=term, nonSuspiciousOnly="true"), "ClawHub", pause=0.2)
-                  take((data or {}).get("results") or [])
+                  if "ClawHub" in blocked or time.time() > JOB_DEADLINE:
+                      break
+                  data = get_json(
+                      url_with("https://clawhub.ai/api/v1/search", q=term, nonSuspiciousOnly="true"),
+                      "ClawHub",
+                      pause=0.2,
+                  )
+                  take((data or {}).get("results") or [] if isinstance(data, dict) else [])
 
 
           def from_npm():
-              for query in ["keywords:agent-skills android", "keywords:claude-skills android", "android agent skill",
-                            "jetpack compose skill", "kotlin agent skill", "mobile agent skills"]:
+              queries = [
+                  "keywords:agent-skills android", "keywords:claude-skills android", "android agent skill",
+                  "jetpack compose skill", "kotlin agent skill", "mobile agent skills",
+              ]
+              for query in queries:
                   for start in range(0, 1000, 250):
-                      data = get_json(url_with("https://registry.npmjs.org/-/v1/search", text=query, size=250, **{"from": start}), "npm registry", pause=1)
-                      for item in (data or {}).get("objects", []):
-                          p = item.get("package", {})
-                          about = f"{p.get('name', '')} {p.get('description', '')} {' '.join(p.get('keywords') or [])}"
+                      if "npm registry" in blocked or time.time() > JOB_DEADLINE:
+                          return
+                      data = get_json(
+                          url_with("https://registry.npmjs.org/-/v1/search", text=query, size=250, **{"from": start}),
+                          "npm registry",
+                          pause=1,
+                      )
+                      if not isinstance(data, dict):
+                          break
+                      for item in data.get("objects") or []:
+                          p = (item or {}).get("package") or {}
+                          name = p.get("name") or ""
+                          if not name:
+                              continue
+                          about = f"{name} {p.get('description', '')} {' '.join(p.get('keywords') or [])}"
                           if re.search(r"skill", about, re.I) and (CORE.search(about) or NEAR.search(about)):
                               links = p.get("links") or {}
-                              record({"name": p["name"], "description": p.get("description", ""), "repo": links.get("repository", ""),
-                                      "url": links.get("npm", ""), "stars": None, "installs": None}, "npm registry")
-                      if not data or start + 250 >= data.get("total", 0):
+                              record(
+                                  {
+                                      "name": name,
+                                      "description": p.get("description", ""),
+                                      "repo": links.get("repository", ""),
+                                      "url": links.get("npm", ""),
+                                      "stars": None,
+                                      "installs": None,
+                                  },
+                                  "npm registry",
+                              )
+                      if start + 250 >= (to_int(data.get("total")) or 0):
                           break
 
 
@@ -318,20 +597,32 @@ jobs:
               searches = [{"search": w} for w in ("android-skill", "agent-skills", "claude-skills", "compose-skill", "kotlin-skills")]
               for extra in searches + [{"topic": "agent-skills"}, {"topic": "claude-skills"}]:
                   for page in range(1, 11):
+                      if "GitLab" in blocked or time.time() > JOB_DEADLINE:
+                          return
                       data = get_json(url_with(base, per_page=100, page=page, **extra), "GitLab", pause=1)
-                      for p in data or []:
-                          add_repo(p.get("web_url", ""), "GitLab", p.get("star_count"))
-                      if not data or len(data) < 100:
+                      if not isinstance(data, list):
+                          break
+                      for p in data:
+                          if isinstance(p, dict):
+                              add_repo(p.get("web_url", ""), "GitLab", p.get("star_count"))
+                      if len(data) < 100:
                           break
 
 
           def from_codeberg():
               for word in ("skill", "agent-skills", "claude", "android-skill"):
                   for page in range(1, 11):
-                      data = get_json(url_with("https://codeberg.org/api/v1/repos/search", q=word, limit=50, page=page), "Codeberg", pause=1)
-                      found = (data or {}).get("data") or []
+                      if "Codeberg" in blocked or time.time() > JOB_DEADLINE:
+                          return
+                      data = get_json(
+                          url_with("https://codeberg.org/api/v1/repos/search", q=word, limit=50, page=page),
+                          "Codeberg",
+                          pause=1,
+                      )
+                      found = (data.get("data") or []) if isinstance(data, dict) else []
                       for p in found:
-                          add_repo(p.get("html_url", ""), "Codeberg", p.get("stars_count"))
+                          if isinstance(p, dict):
+                              add_repo(p.get("html_url", ""), "Codeberg", p.get("stars_count"))
                       if len(found) < 50:
                           break
 
@@ -339,41 +630,88 @@ jobs:
           def from_skills_directory():          # the open registry needs no key; a key switches to the keyed API
               key = os.environ.get("SKILLS_DIRECTORY_KEY", "")
               path = "v1/skills" if key else "registry"
+
               def shape(d):
+                  if not isinstance(d, dict):
+                      return []
                   items = d.get("data") or d.get("skills") or []
-                  return [dict(i, url=f"https://www.skillsdirectory.com/skills/{urllib.parse.quote(str(i.get('slug', '')))}") for i in items]
-              def more(d, f):
-                  page = d.get("pagination") or {}
+                  return [
+                      dict(i, url=f"https://www.skillsdirectory.com/skills/{urllib.parse.quote(str(i.get('slug', '')))}")
+                      for i in items if isinstance(i, dict)
+                  ]
+
+              def more(d, f, p):
+                  page = (d.get("pagination") or {}) if isinstance(d, dict) else {}
                   return bool(page.get("hasMore") or page.get("hasNextPage"))
-              paged("Skills Directory", lambda t, p: url_with(f"https://www.skillsdirectory.com/api/{path}", q=t, limit=100, offset=p * 100),
-                    more, key, max_pages=8, shape=shape)
+
+              paged(
+                  "Skills Directory",
+                  lambda t, p: url_with(f"https://www.skillsdirectory.com/api/{path}", q=t, limit=100, offset=p * 100),
+                  more,
+                  key,
+                  max_pages=8,
+                  shape=shape,
+              )
 
 
           def from_smithery():
               def shape(d):
-                  return [dict(i, url="https://smithery.ai/skills/" + urllib.parse.quote(f"{i.get('namespace', '')}/{i.get('slug', '')}"))
-                          for i in d.get("skills") or []]
-              seen_pages = {}
-              def url(term, page):
-                  seen_pages["now"] = page + 1
-                  return url_with("https://api.smithery.ai/skills", q=term, page=page + 1, pageSize=100)
-              paged("Smithery", url, lambda d, f: seen_pages["now"] < (d.get("pagination") or {}).get("totalPages", 0),
-                    os.environ.get("SMITHERY_API_KEY", ""), shape=shape)
+                  if not isinstance(d, dict):
+                      return []
+                  return [
+                      dict(
+                          i,
+                          url="https://smithery.ai/skills/" + urllib.parse.quote(
+                              f"{i.get('namespace', '')}/{i.get('slug', '')}", safe="/"
+                          ),
+                      )
+                      for i in d.get("skills") or [] if isinstance(i, dict)
+                  ]
+
+              paged(
+                  "Smithery",
+                  lambda t, p: url_with("https://api.smithery.ai/skills", q=t, page=p + 1, pageSize=100),
+                  lambda d, f, p: isinstance(d, dict) and (p + 1) < (to_int((d.get("pagination") or {}).get("totalPages")) or 0),
+                  os.environ.get("SMITHERY_API_KEY", ""),
+                  shape=shape,
+              )
 
 
-          def lobehub_token(client_id, secret):
-              """Sign in the same way LobeHub's official client does."""
-              address = "https://market.lobehub.com/oauth/token"
-              encode = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=")
-              now = int(time.time())
-              claims = {"iss": client_id, "sub": client_id, "aud": address, "jti": str(uuid.uuid4()), "iat": now, "exp": now + 300}
-              signed = encode(b'{"alg":"HS256"}') + b"." + encode(json.dumps(claims).encode())
-              proof = signed + b"." + encode(hmac.new(secret.encode(), signed, hashlib.sha256).digest())
-              form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_assertion": proof.decode(),
-                  "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}).encode()
-              request = urllib.request.Request(address, data=form, headers={"User-Agent": "android-skill-finder"})
-              with urllib.request.urlopen(request, timeout=40) as response:
-                  return json.load(response)["access_token"]
+          def lobehub_token_provider(client_id, secret):
+              """Sign in the same way LobeHub's official client does, refreshing before expiry."""
+              cache = {"token": "", "exp": 0}
+
+              def get_token():
+                  now = int(time.time())
+                  if cache["token"] and now < cache["exp"] - 30:
+                      return cache["token"]
+                  address = "https://market.lobehub.com/oauth/token"
+                  encode = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=")
+                  claims = {"iss": client_id, "sub": client_id, "aud": address, "jti": str(uuid.uuid4()), "iat": now, "exp": now + 300}
+                  signed = encode(b'{"alg":"HS256"}') + b"." + encode(json.dumps(claims).encode())
+                  proof = signed + b"." + encode(hmac.new(secret.encode(), signed, hashlib.sha256).digest())
+                  form = urllib.parse.urlencode(
+                      {
+                          "grant_type": "client_credentials",
+                          "client_assertion": proof.decode(),
+                          "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                      }
+                  ).encode()
+                  request = urllib.request.Request(
+                      address,
+                      data=form,
+                      headers={
+                          "User-Agent": "android-skill-finder",
+                          "Content-Type": "application/x-www-form-urlencoded",
+                      },
+                  )
+                  with urllib.request.urlopen(request, timeout=40) as response:
+                      body = json.load(response)
+                  cache["token"] = body["access_token"]
+                  cache["exp"] = now + (to_int(body.get("expires_in")) or 300)
+                  return cache["token"]
+
+              return get_token
 
 
           def from_lobehub():
@@ -381,47 +719,71 @@ jobs:
               if not (client_id and secret):
                   status["LobeHub"] = "skipped: needs your own LobeHub client (secrets LOBEHUB_CLIENT_ID and LOBEHUB_CLIENT_SECRET)"
                   return
+
               def shape(d):
+                  if not isinstance(d, dict):
+                      return []
                   out = []
                   for i in d.get("items") or []:
+                      if not isinstance(i, dict):
+                          continue
                       git_info = i.get("github") or {}
-                      out.append(dict(i, githubUrl=git_info.get("url", ""), stars=git_info.get("stars"),
-                                      url="https://lobehub.com/skills/" + urllib.parse.quote(str(i.get("identifier", "")))))
+                      out.append(
+                          dict(
+                              i,
+                              githubUrl=git_info.get("url", ""),
+                              stars=git_info.get("stars"),
+                              url="https://lobehub.com/skills/" + urllib.parse.quote(str(i.get("identifier", ""))),
+                          )
+                      )
                   return out
-              number = {}
-              def url(term, page):
-                  number["now"] = page + 1
-                  return url_with("https://market.lobehub.com/api/v1/skills", q=term, page=page + 1, pageSize=50)
-              paged("LobeHub", url, lambda d, f: number["now"] < d.get("totalPages", 0),
-                    lobehub_token(client_id, secret), shape=shape)
+
+              paged(
+                  "LobeHub",
+                  lambda t, p: url_with("https://market.lobehub.com/api/v1/skills", q=t, page=p + 1, pageSize=50),
+                  lambda d, f, p: isinstance(d, dict) and (p + 1) < (to_int(d.get("totalPages")) or 0),
+                  lobehub_token_provider(client_id, secret),
+                  shape=shape,
+              )
 
 
           def from_skills_hub():
               """Agent Skills Hub publishes its catalog as an open dataset (CC BY 4.0) on Hugging Face."""
               base, dataset = "https://datasets-server.huggingface.co", "jasonzhuyansen/agent-skills-security-grades"
-              splits = (get_json(url_with(base + "/splits", dataset=dataset), HUB) or {}).get("splits") or []
+              splits = ((get_json(url_with(base + "/splits", dataset=dataset), HUB) or {}).get("splits") or [])
               if not splits:
                   return
               where = {"dataset": dataset, "config": splits[0]["config"], "split": splits[0]["split"]}
               for term in ("android", "kotlin", "jetpack", "compose", "gradle", "apk", "adb"):
                   for offset in range(0, 3000, 100):
+                      if HUB in blocked or time.time() > JOB_DEADLINE:
+                          return
                       data = get_json(url_with(base + "/search", query=term, offset=offset, length=100, **where), HUB, pause=1)
-                      rows = (data or {}).get("rows") or []
+                      rows = (data.get("rows") or []) if isinstance(data, dict) else []
                       for item in rows:
-                          row = item.get("row") or {}
+                          row = (item or {}).get("row") or {}
                           add_repo(row.get("repo_full_name", ""), HUB, row.get("stars"))
-                      if not rows or offset + 100 >= data.get("num_rows_total", 0):
+                      if not rows or offset + 100 >= (to_int(data.get("num_rows_total")) or 0):
                           break
 
 
           def from_gitee():
               for word in ("agent-skills", "claude-skills", "android-skill", "android skill", "compose skill"):
                   for page in range(1, 6):
-                      data = get_json(url_with("https://gitee.com/api/v5/search/repositories", q=word, page=page, per_page=100),
-                                      "Gitee", os.environ.get("GITEE_TOKEN", ""), pause=1)
-                      for p in data if isinstance(data, list) else []:
-                          add_repo(p.get("html_url", ""), "Gitee", p.get("stargazers_count"))
-                      if not isinstance(data, list) or len(data) < 100:
+                      if "Gitee" in blocked or time.time() > JOB_DEADLINE:
+                          return
+                      data = get_json(
+                          url_with("https://gitee.com/api/v5/search/repositories", q=word, page=page, per_page=100),
+                          "Gitee",
+                          os.environ.get("GITEE_TOKEN", ""),
+                          pause=1,
+                      )
+                      if not isinstance(data, list):
+                          break
+                      for p in data:
+                          if isinstance(p, dict):
+                              add_repo(p.get("html_url", ""), "Gitee", p.get("stargazers_count"))
+                      if len(data) < 100:
                           break
 
 
@@ -431,41 +793,52 @@ jobs:
               if not token:
                   status[PRIVATE] = "skipped: optional (secret PRIVATE_REPOS_TOKEN)"
                   return
-              if os.environ.get("REPO_PRIVATE") != "true":
+              if (os.environ.get("REPO_PRIVATE") or "").strip().lower() != "true":
                   status[PRIVATE] = "skipped: this finder repository is not private, so private names would be exposed"
                   return
               for page in range(1, 21):
-                  data = get_json(url_with("https://api.github.com/user/repos", visibility="private", per_page=100, page=page), PRIVATE, token)
-                  for p in data or []:
-                      key = add_repo(p.get("full_name", ""), PRIVATE)
-                      if key:
-                          repos[key]["private"] = True
-                  if not data or len(data) < 100:
+                  if PRIVATE in blocked or time.time() > JOB_DEADLINE:
+                      return
+                  data = get_json(
+                      url_with("https://api.github.com/user/repos", visibility="private", per_page=100, page=page),
+                      PRIVATE,
+                      token,
+                  )
+                  if not isinstance(data, list):
+                      break
+                  for p in data:
+                      if isinstance(p, dict):
+                          key = add_repo(p.get("full_name", ""), PRIVATE)
+                          if key:
+                              repos[key]["private"] = True
+                  if len(data) < 100:
                       break
 
 
-          def sharded(kind, query, lo, hi, qualifier, fmt, pause, deadline, handle):
+          def sharded(kind, source, query, lo, hi, qualifier, fmt, pause, deadline, handle):
               """GitHub returns at most 1000 results per search, so split the range until each part fits."""
-              source = f"GitHub {kind} search"
-              if time.time() > deadline or source in blocked:
+              if time.time() > deadline or time.time() > JOB_DEADLINE or source in blocked:
                   return False
+
               def fetch(q, page):
                   url = url_with(f"https://api.github.com/search/{kind}", q=q, per_page=100, page=page)
                   return get_json(url, source, os.environ.get("GH_TOKEN", ""), pause)
+
               q = f"{query} {qualifier}:{fmt(lo)}..{fmt(hi)}"
               data = fetch(q, 1)
-              if data is None:
+              if not isinstance(data, dict):
                   return False
-              total = data.get("total_count", 0)
+              total = to_int(data.get("total_count")) or 0
               if total > 1000 and hi > lo:
                   mid = (lo + hi) // 2
-                  a = sharded(kind, query, lo, mid, qualifier, fmt, pause, deadline, handle)
-                  b = sharded(kind, query, mid + 1, hi, qualifier, fmt, pause, deadline, handle)
+                  a = sharded(kind, source, query, lo, mid, qualifier, fmt, pause, deadline, handle)
+                  b = sharded(kind, source, query, mid + 1, hi, qualifier, fmt, pause, deadline, handle)
                   return a and b
               complete, page = total <= 1000 and not data.get("incomplete_results"), 1
-              while data:
-                  for item in data.get("items", []):
-                      handle(item)
+              while isinstance(data, dict):
+                  for item in data.get("items") or []:
+                      if isinstance(item, dict):
+                          handle(item)
                   if page * 100 >= min(total, 1000):
                       return complete
                   page += 1
@@ -474,46 +847,90 @@ jobs:
 
 
           def from_code_search():
-              deadline, partial = time.time() + CODE_MINUTES * 60, 0
+              source = "GitHub code search"
+              deadline, partial = min(time.time() + CODE_MINUTES * 60, JOB_DEADLINE), 0
               for q in CODE_QUERIES:
-                  partial += not sharded("code", q, 0, 384000, "size", str, 7, deadline,
-                                         lambda i: add_repo(i["repository"]["full_name"], "GitHub code search"))
+                  ok = sharded(
+                      "code",
+                      source,
+                      q,
+                      0,
+                      384000,
+                      "size",
+                      str,
+                      7,
+                      deadline,
+                      lambda i: add_repo((i.get("repository") or {}).get("full_name", ""), source),
+                  )
+                  partial += not ok
               if partial:
-                  errors.setdefault("GitHub code search", f"{partial} of {len(CODE_QUERIES)} searches were cut short")
+                  errors.setdefault(source, f"{partial} of {len(CODE_QUERIES)} searches were cut short")
 
 
           def from_repo_search():
+              source = "GitHub repository search"
               day = lambda n: datetime.date.fromordinal(n).isoformat()
-              start, end = datetime.date(2008, 1, 1).toordinal(), datetime.date.today().toordinal()
-              deadline, partial = time.time() + 30 * 60, 0
+              today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+              start, end = datetime.date(2008, 1, 1).toordinal(), today_utc.toordinal()
+              deadline, partial = min(time.time() + REPO_MINUTES * 60, JOB_DEADLINE), 0
               for q in REPO_QUERIES:
-                  partial += not sharded("repositories", q, start, end, "created", day, 2.5, deadline,
-                                         lambda i: add_repo(i["full_name"], "GitHub repository search", i.get("stargazers_count")))
+                  ok = sharded(
+                      "repositories",
+                      source,
+                      q,
+                      start,
+                      end,
+                      "created",
+                      day,
+                      2.5,
+                      deadline,
+                      lambda i: add_repo(i.get("full_name", ""), source, i.get("stargazers_count")),
+                  )
+                  partial += not ok
               if partial:
-                  errors.setdefault("GitHub repositories search", f"{partial} of {len(REPO_QUERIES)} searches were cut short")
+                  errors.setdefault(source, f"{partial} of {len(REPO_QUERIES)} searches were cut short")
 
 
           # Order matters: if there are too many repositories, the earlier sources are scanned first
-          SOURCES = [("Official and known repos", from_builtin), ("Your seeds.txt", from_seeds_file), (PRIVATE, from_private),
-              ("skills.sh", from_skills_sh), ("SkillsMP", from_skillsmp), ("claude-plugins.dev", from_claude_plugins),
-              ("Skillselion", from_skillselion), ("skills.lc", from_skills_lc), ("ClawHub", from_clawhub),
-              ("Skills Directory", from_skills_directory), ("Smithery", from_smithery), ("LobeHub", from_lobehub),
-              (HUB, from_skills_hub), ("Gitee", from_gitee),
-              ("GitHub code search", from_code_search), ("npm registry", from_npm), ("GitLab", from_gitlab),
-              ("Codeberg", from_codeberg), ("Awesome lists and marketplaces", from_lists),
-              ("GitHub repository search", from_repo_search)]
-          ERROR_NAMES = {"GitHub repository search": "GitHub repositories search"}
+          SOURCES = [
+              ("Official and known repos", from_builtin),
+              ("Your seeds.txt", from_seeds_file),
+              (PRIVATE, from_private),
+              ("skills.sh", from_skills_sh),
+              ("SkillsMP", from_skillsmp),
+              ("claude-plugins.dev", from_claude_plugins),
+              ("Skillselion", from_skillselion),
+              ("skills.lc", from_skills_lc),
+              ("ClawHub", from_clawhub),
+              ("Skills Directory", from_skills_directory),
+              ("Smithery", from_smithery),
+              ("LobeHub", from_lobehub),
+              (HUB, from_skills_hub),
+              ("Gitee", from_gitee),
+              ("GitHub code search", from_code_search),
+              ("npm registry", from_npm),
+              ("GitLab", from_gitlab),
+              ("Codeberg", from_codeberg),
+              ("Awesome lists and marketplaces", from_lists),
+              ("GitHub repository search", from_repo_search),
+          ]
 
 
           def discover():
+              debug_dir = f"{OUT}/debug"
+              if os.path.isdir(debug_dir):
+                  shutil.rmtree(debug_dir, ignore_errors=True)
               for name, run in SOURCES:
+                  if time.time() > JOB_DEADLINE:
+                      status[name] = "skipped: job time budget reached"
+                      continue
                   print(f"Searching: {name}", flush=True)
                   try:
                       run()
                   except Exception as e:         # one broken source must not stop the others
                       problem(name, f"unexpected reply ({type(e).__name__})")
                   if name not in status:
-                      error = errors.get(ERROR_NAMES.get(name, name))
+                      error = errors.get(name)
                       if error:
                           status[name] = ("partial: " if seen[name] else "failed: ") + error
                       elif not seen[name]:
@@ -521,100 +938,169 @@ jobs:
                       else:
                           status[name] = "ok"
                       if not seen[name] and name in samples and name != PRIVATE:   # keep a sample so the reader can be fixed
-                          os.makedirs(f"{OUT}/debug", exist_ok=True)
-                          file = re.sub(r"\W+", "-", name.lower())
-                          with open(f"{OUT}/debug/{file}.json", "w", encoding="utf-8") as f:
+                          os.makedirs(debug_dir, exist_ok=True)
+                          file = re.sub(r"\W+", "-", name.lower()).strip("-")
+                          with open(f"{debug_dir}/{file}.json", "w", encoding="utf-8") as f:
                               f.write(json.dumps(samples[name])[:4000])
 
 
-          def git(args, cwd=None, stdin=None, extra=None):
+          def git(args, cwd=None, stdin=None, extra=None, timeout=120):
               env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1")
               for secret in SECRETS:
                   env.pop(secret, None)
               env.update(extra or {})
-              return subprocess.run(["git", *args], cwd=cwd, input=stdin, env=env, timeout=120,
-                                    capture_output=True, check=True).stdout
+              return subprocess.run(
+                  ["git", *args],
+                  cwd=cwd,
+                  input=stdin,
+                  env=env,
+                  timeout=timeout,
+                  capture_output=True,
+                  check=True,
+              ).stdout
+
+
+          def unquote_yaml(val):
+              val = val.strip()
+              if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                  return val[1:-1]
+              return val
 
 
           def meta(text):
-              """Read name and description from the YAML header without extra libraries."""
-              out, key = {}, None
-              m = re.match(r"﻿?---\s*\n(.*?)\n---", text, re.S)
+              """Read name and description from YAML frontmatter without extra libraries."""
+              out, key, block = {}, None, False
+              m = re.match(r"\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
               for line in (m.group(1).splitlines() if m else []):
-                  k = re.match(r"(name|description):\s*(.*)", line)
+                  k = re.match(r"(name|description):[ \t]*(.*)", line)
                   if k:
-                      key, val = k.group(1), k.group(2).strip()
-                      out[key] = "" if re.fullmatch(r"[>|][+-]?", val) else val.strip("\"'")
-                  elif key and line[:1] in (" ", "\t"):
-                      out[key] = (out[key] + " " + line.strip().strip("\"'")).strip()
+                      key, raw = k.group(1), k.group(2).strip()
+                      block = bool(re.fullmatch(r"[>|][+-]?", raw))
+                      out[key] = "" if block else unquote_yaml(raw)
+                  elif key and (line[:1] in (" ", "\t") or (block and not line.strip())):
+                      chunk = line.strip()
+                      if chunk:
+                          out[key] = (out[key] + " " + (chunk if block else unquote_yaml(chunk))).strip()
                   else:
-                      key = None
+                      key, block = None, False
               return out
 
 
-          CORE = re.compile(r"android|jetpack|\badb\b|\bapks?\b(?! add)|logcat|play store|google play|wear ?os|compose multiplatform", re.I)
-          NEAR = re.compile(r"kotlin|gradle|\bmobile\b|material (design )?(3|you)|react.native|flutter", re.I)
-          TOPICS = [("UI and design", r"compose|ui\b|ux\b|design|material|layout|animation|theme"),
-              ("Security and reverse engineering", r"secur|reverse|pentest|frida|decompil|owasp|vulnerab"),
-              ("Testing and debugging", r"test|debug|logcat|crash|espresso|emulator|\badb\b"),
-              ("Build and release", r"gradle|build|\bagp\b|release|publish|play store|google play|signing|r8|proguard"),
-              ("Performance", r"perform|recomposition|memory|startup|baseline"),
-              ("Architecture and code", r"architect|mvvm|mvi\b|hilt|room\b|coroutine|flow|navigation|kotlin|migrat")]
-
-
-          def classify(path, info, text):
-              head = f"{path} {info.get('name', '')} {info.get('description', '')}"
-              mentions = len(re.findall(r"android", text, re.I))
-              if CORE.search(head):
-                  match = "android"
-              elif NEAR.search(head) and mentions:
-                  match = "related"
-              elif mentions >= 3:
-                  match = "mentions"
-              else:
-                  return None
-              return match, next((t for t, rx in TOPICS if re.search(rx, head, re.I)), "Other")
+          def read_blobs_batch(oids, cwd, auth):
+              """Read multiple git blobs in a single cat-file --batch call."""
+              if not oids:
+                  return {}
+              raw = git(
+                  ["cat-file", "--batch"],
+                  cwd=cwd,
+                  stdin=("".join(o + "\n" for o in oids)).encode(),
+                  extra=auth,
+                  timeout=180,
+              )
+              out, pos, total = {}, 0, len(raw)
+              while pos < total:
+                  nl = raw.find(b"\n", pos)
+                  if nl == -1:
+                      break
+                  header = raw[pos:nl].decode("utf-8", "replace").split()
+                  pos = nl + 1
+                  if len(header) >= 3 and header[1] == "blob" and header[2].isdigit():
+                      size = int(header[2])
+                      out[header[0]] = raw[pos : pos + min(size, 200_000)]
+                      pos += size + 1           # skip trailing newline after blob payload
+              return out
 
 
           def scan(key):
               """Download only the SKILL.md files of one repository. Nothing from it is ever run."""
+              if time.time() > JOB_DEADLINE:
+                  return [], 0, False, "timeout"
               repo, tmp, auth = repos[key], tempfile.mkdtemp(), {}
               if repo.get("private"):            # sent to github.com only, and never written to the command line
                   basic = base64.b64encode(f"x-access-token:{os.environ['PRIVATE_REPOS_TOKEN']}".encode()).decode()
-                  auth = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-                          "GIT_CONFIG_VALUE_0": "Authorization: Basic " + basic}
+                  auth = {
+                      "GIT_CONFIG_COUNT": "1",
+                      "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                      "GIT_CONFIG_VALUE_0": "Authorization: Basic " + basic,
+                  }
               try:
-                  git(["clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout",
-                       f"https://{repo['host']}/{repo['path']}.git", tmp], extra=auth)
+                  clone_url = f"https://{repo['host']}/{repo['path']}.git"
+                  safe_cfg = ["-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null"]
+                  used_partial = True
+                  try:
+                      git([*safe_cfg, "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", clone_url, tmp], extra=auth)
+                  except subprocess.CalledProcessError as e:
+                      err = (e.stderr or b"").decode("utf-8", "replace").lower()
+                      if "filter" in err or "not supported" in err:
+                          used_partial = False
+                          shutil.rmtree(tmp, ignore_errors=True)
+                          os.makedirs(tmp, exist_ok=True)
+                          git([*safe_cfg, "clone", "-q", "--depth", "1", "--no-checkout", clone_url, tmp], extra=auth)
+                      else:
+                          raise
+
                   files = []
-                  for entry in git(["ls-tree", "-r", "-z", "HEAD"], tmp).split(b"\0"):
-                      if not entry:
+                  for entry in git(["ls-tree", "-r", "-l", "-z", "HEAD"], tmp).split(b"\0"):
+                      if not entry or b"\t" not in entry:
                           continue
-                      head, path = entry.split(b"\t", 1)
-                      mode, kind, oid = head.split()
-                      path = path.decode("utf-8", "replace")
-                      if kind == b"blob" and mode != b"120000" and path.rsplit("/", 1)[-1].lower() == "skill.md":
-                          files.append((path, oid.decode()))
+                      head, path_b = entry.split(b"\t", 1)
+                      meta_parts = head.split()
+                      if len(meta_parts) < 4:
+                          continue
+                      mode, kind, oid, size_b = meta_parts[0], meta_parts[1], meta_parts[2], meta_parts[3]
+                      path = path_b.decode("utf-8", "replace")
+                      if kind != b"blob" or mode == b"120000" or path.rsplit("/", 1)[-1].lower() != "skill.md":
+                          continue
+                      if size_b.isdigit() and int(size_b) > MAX_SKILL_BYTES:
+                          continue
+                      files.append((path, oid.decode()))
+
                   cut, files = len(files) > 1500, files[:1500]
-                  if files:
+                  if files and used_partial:
                       try:                       # one download for all files; otherwise git fetches them one by one
-                          git(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-                               "--filter=blob:none", "--stdin", "origin"], tmp, "".join(o + "\n" for _, o in files).encode(), extra=auth)
+                          git(
+                              ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                               "--filter=blob:none", "--stdin", "origin"],
+                              tmp,
+                              "".join(o + "\n" for _, o in files).encode(),
+                              extra=auth,
+                          )
                       except subprocess.SubprocessError:
                           pass
+
                   commit = git(["rev-parse", "HEAD"], tmp).decode().strip()
-                  view = {"github.com": "blob/HEAD", "gitlab.com": "-/blob/HEAD", "gitee.com": f"blob/{commit}"}.get(repo["host"], f"src/commit/{commit}")
+                  view = {
+                      "github.com": "blob/HEAD",
+                      "gitlab.com": "-/blob/HEAD",
+                      "gitee.com": f"blob/{commit}",
+                  }.get(repo["host"], f"src/commit/{commit}")
+
+                  unique_oids = list(dict.fromkeys(oid for _, oid in files))
+                  blobs = read_blobs_batch(unique_oids, tmp, auth)
+
                   found = []
                   for path, oid in files:
-                      text = git(["cat-file", "blob", oid], tmp, extra=auth)[:200_000].decode("utf-8", "replace")
+                      raw = blobs.get(oid)
+                      if raw is None:
+                          continue
+                      text = raw.decode("utf-8", "replace")
                       info = meta(text)
                       hit = classify(path, info, text)
                       if hit:
                           parts = path.split("/")
                           name = info.get("name") or (parts[-2] if len(parts) > 1 else repo["path"].split("/")[-1])
-                          found.append({"name": name, "description": info.get("description", ""), "match": hit[0],
-                                        "topic": hit[1], "key": key, "path": path, "id": oid,
-                                        "url": f"https://{repo['host']}/{repo['path']}/{view}/{urllib.parse.quote(path)}"})
+                          found.append(
+                              {
+                                  "name": name,
+                                  "description": info.get("description", ""),
+                                  "match": hit[0],
+                                  "topic": hit[1],
+                                  "key": key,
+                                  "path": path,
+                                  "id": oid,
+                                  "url": f"https://{repo['host']}/{repo['path']}/{view}/{urllib.parse.quote(path, safe='/')}",
+                              }
+                          )
                   return found, len(files), cut, None
               except (subprocess.SubprocessError, OSError, ValueError) as e:
                   return [], 0, False, type(e).__name__
@@ -622,16 +1108,28 @@ jobs:
                   shutil.rmtree(tmp, ignore_errors=True)
 
 
-          def clean(value, limit=200):
-              """Make text from strangers safe for a Markdown table or a spreadsheet cell."""
-              s = " ".join(str(value).split()).replace("|", "/").replace("<", "(").replace(">", ")")
+          def md_clean(value, limit=200):
+              """Make text from strangers safe for a Markdown table cell."""
+              s = " ".join(str(value or "").split()).replace("|", "/").replace("<", "(").replace(">", ")")
               s = s.replace("[", "(").replace("]", ")").replace("`", "'")
-              s = s if len(s) <= limit else s[: limit - 3] + "..."
-              return "'" + s if s[:1] in ("=", "+", "-", "@") else s
+              return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+          def csv_cell(value, limit=1000):
+              """Make text safe for CSV/spreadsheet apps without breaking Markdown output."""
+              if value is None or isinstance(value, (bool, int, float)):
+                  return value
+              s = " ".join(str(value).split())
+              if limit and len(s) > limit:
+                  s = s[: limit - 3] + "..."
+              return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
 
 
           def safe_url(url):
-              return urllib.parse.quote(str(url), safe=":/?&=%#.-_~+@")
+              u = str(url or "").strip()
+              if not u.startswith(("https://", "http://")):
+                  return ""
+              return urllib.parse.quote(u, safe=":/?&=%#.-_~+@")
 
 
           def merge(found):
@@ -643,19 +1141,29 @@ jobs:
               for entry in listings:
                   if entry["key"]:
                       listed[entry["key"]].add(entry["source"])
-              rows = []
+
+              rows, by_name = [], {}
               for copies in groups.values():
                   def rank(s):
                       r = repos[s["key"]]
-                      return (s["key"].split("/")[0] not in OFFICIAL, -(r["stars"] or 0), len(s["path"]), s["key"])
-                  best = min(copies, key=rank)
+                      return (not is_official_key(s["key"]), -(r["stars"] or 0), len(s["path"]), s["key"])
+
+                  best = dict(min(copies, key=rank))
                   r = repos[best["key"]]
                   sources = set(r["via"]) | listed[best["key"]]
-                  best.update(official=r["host"] == "github.com" and best["key"].split("/")[0] in OFFICIAL,
-                              copies=len(copies), stars=r["stars"], installs=None, repo=r["name"],
-                              found_via="; ".join(sorted(sources)))
+                  best.update(
+                      official=is_official_key(best["key"]),
+                      copies=len(copies),
+                      stars=r["stars"],
+                      installs=None,
+                      repo=r["name"],
+                      found_via="; ".join(sorted(sources)),
+                  )
                   rows.append(best)
-              by_name = {(s["key"], s["name"].lower()): s for s in rows}
+                  # Map every scanned copy's (repo_key, skill_name) to the canonical row so installs attach properly
+                  for c in copies:
+                      by_name[(c["key"], c["name"].lower())] = best
+
               covered, extra = {s["key"] for s in found}, {}
               for entry in listings:
                   match = by_name.get((entry["key"], entry["name"].lower()))
@@ -664,58 +1172,125 @@ jobs:
                   if entry["key"] in covered:    # the real files were read, so skip the directory's copy
                       continue
                   ident = (entry["name"].lower(), entry["key"] or entry["url"])
-                  row = extra.setdefault(ident, dict(entry, official=False, copies=1, found_via=entry["source"],
-                                                     repo=repos[entry["key"]]["name"] if entry["key"] else ""))
+                  row = extra.setdefault(
+                      ident,
+                      dict(
+                          entry,
+                          official=False,
+                          copies=1,
+                          found_via=entry["source"],
+                          repo=repos[entry["key"]]["name"] if entry["key"] else "",
+                      ),
+                  )
                   if entry["source"] not in row["found_via"].split("; "):
                       row["found_via"] += "; " + entry["source"]
               rows += list(extra.values())
-              rows.sort(key=lambda s: (not s["official"], -(s["installs"] or 0), -(s["stars"] or 0),
-                                       -s["copies"], s["name"].lower()))
+              rows.sort(
+                  key=lambda s: (
+                      not s["official"],
+                      -(s["installs"] or 0),
+                      -(s["stars"] or 0),
+                      -s["copies"],
+                      s["name"].lower(),
+                  )
+              )
               return rows
 
 
+          def build_summary(rows, scanned, failed, total_files):
+              count = collections.Counter(s["match"] for s in rows)
+              today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+              summary = [
+                  f"# Android AI skills, found {today}",
+                  "",
+                  f"- **{count['android']}** Android skills, **{count['related']}** closely related, "
+                  f"**{count['mentions']}** that only mention Android (CSV only)",
+                  f"- Scanned {scanned} repositories and {total_files} SKILL.md files; {failed} repositories could not be read",
+                  "- These are files from strangers. Read a skill and its scripts before you install it",
+                  "",
+                  "## Sources in this run",
+                  "",
+                  "| Source | Result | Entries read |",
+                  "|---|---|---|",
+              ]
+              summary += [f"| {name} | {md_clean(status.get(name, 'not run'))} | {seen[name]} |" for name, _ in SOURCES]
+              summary += ["", f"Not searched: {NOT_SEARCHED}.", ""]
+              if seen[HUB]:
+                  summary += ["Some repository names come from the Agent Skills Hub dataset (CC BY 4.0, agentskillshub.top).", ""]
+              if notes:
+                  summary += ["## Other gaps", ""] + [f"- {md_clean(n)}" for n in notes] + [""]
+              return summary
+
+
           def report(rows, scanned, failed, total_files):
+              summary = build_summary(rows, scanned, failed, total_files)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write("\n".join(summary) + "\n")
+              print("\n".join(summary))
+
+              if not rows:
+                  raise SystemExit("Nothing found. Existing results were left untouched. See the source table above.")
+
               os.makedirs(OUT, exist_ok=True)
               cols = ["name", "match", "topic", "official", "stars", "installs", "copies", "repo", "found_via", "url", "description"]
               with open(f"{OUT}/skills.csv", "w", newline="", encoding="utf-8") as f:
                   w = csv.writer(f)
                   w.writerow(cols)
                   for s in rows:
-                      w.writerow([clean(s[c], 1000) if c in ("name", "description") else s[c] for c in cols])
-              count = collections.Counter(s["match"] for s in rows)
-              summary = [f"# Android AI skills, found {datetime.date.today().isoformat()}", "",
-                  f"- **{count['android']}** Android skills, **{count['related']}** closely related, "
-                  f"**{count['mentions']}** that only mention Android (CSV only)",
-                  f"- Scanned {scanned} repositories and {total_files} SKILL.md files; {failed} repositories could not be read",
-                  "- These are files from strangers. Read a skill and its scripts before you install it", "",
-                  "## Sources in this run", "", "| Source | Result | Entries read |", "|---|---|---|"]
-              summary += [f"| {name} | {clean(status.get(name, 'not run'))} | {seen[name]} |" for name, _ in SOURCES]
-              summary += ["", f"Not searched: {NOT_SEARCHED}.", ""]
-              if seen[HUB]:
-                  summary += ["Some repository names come from the Agent Skills Hub dataset (CC BY 4.0, agentskillshub.top).", ""]
-              if notes:
-                  summary += ["## Other gaps", ""] + [f"- {clean(n)}" for n in notes] + [""]
-              lines, size = list(summary), 0
+                      w.writerow([csv_cell(s.get(c), 1000 if c in ("name", "description") else 0) for c in cols])
+
+              lines = list(summary)
+              size = len(("\n".join(lines) + "\n").encode("utf-8"))
+              truncated = False
+
               for title, match in (("Android skills", "android"), ("Related (Kotlin, Gradle, mobile)", "related")):
+                  if truncated:
+                      break
                   for topic in [t for t, _ in TOPICS] + ["Other"]:
                       part = [s for s in rows if s["match"] == match and s["topic"] == topic]
                       if not part:
                           continue
-                      lines += [f"## {title}: {topic} ({len(part)})", "", "| Skill | From | What it does |", "|---|---|---|"]
+                      header = [f"## {title}: {topic} ({len(part)})", "", "| Skill | From | What it does |", "|---|---|---|"]
+                      header_bytes = len(("\n".join(header) + "\n").encode("utf-8"))
+                      if size + header_bytes >= CATALOG_MAX_BYTES:
+                          truncated = True
+                          break
+                      section_rows = []
                       for s in part[:60]:
                           origin = s["repo"] or f"listed on {s['found_via']}"
-                          row = (f"| [{clean(s['name'], 60)}]({safe_url(s['url'])}) | {clean(origin, 80)}"
-                                 f"{' (official)' if s['official'] else ''} | {clean(s['description'], 140)} |")
-                          size += len(row.encode())
-                          if size < 380_000:     # GitHub stops rendering very large pages
-                              lines.append(row)
-                      if len(part) > 60:
-                          lines.append(f"\n{len(part) - 60} more in `skills.csv`.")
+                          row = (
+                              f"| [{md_clean(s['name'], 60)}]({safe_url(s['url'])}) | {md_clean(origin, 80)}"
+                              f"{' (official)' if s['official'] else ''} | {md_clean(s['description'], 140)} |"
+                          )
+                          row_bytes = len((row + "\n").encode("utf-8"))
+                          if size + header_bytes + row_bytes >= CATALOG_MAX_BYTES:
+                              truncated = True
+                              break
+                          section_rows.append(row)
+                          header_bytes += row_bytes
+                      if not section_rows:
+                          truncated = True
+                          break
+                      lines += header + section_rows
+                      size += header_bytes
+                      if len(part) > len(section_rows):
+                          footer = f"\n{len(part) - len(section_rows)} more in `skills.csv`."
+                          lines.append(footer)
+                          size += len((footer + "\n").encode("utf-8"))
                       lines.append("")
-              open(f"{OUT}/CATALOG.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
-              if os.environ.get("GITHUB_STEP_SUMMARY"):
-                  open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write("\n".join(summary) + "\n")
-              print("\n".join(summary))
+                      size += 1
+                      if truncated:
+                          break
+
+              if truncated:
+                  lines += [
+                      f"*Catalog truncated to stay within GitHub's Markdown render limit. See `skills.csv` for all {len(rows)} entries.*",
+                      "",
+                  ]
+
+              with open(f"{OUT}/CATALOG.md", "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
 
 
           def main():
@@ -727,30 +1302,45 @@ jobs:
               if len(queue) > MAX_REPOS:
                   notes.append(f"Stopped at {MAX_REPOS} of {len(queue)} candidate repositories (raise MAX_REPOS)")
                   queue = queue[:MAX_REPOS]
-              print(f"Scanning {len(queue)} repositories...", flush=True)
-              found, done, failed, total = [], 0, 0, 0
-              with cf.ThreadPoolExecutor(max_workers=8) as pool:
+              print(f"Scanning {len(queue)} repositories with {MAX_WORKERS} workers...", flush=True)
+              found, done, failed, total, timed_out = [], 0, 0, 0, 0
+              with cf.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
                   for key, (skills, n, cut, error) in zip(queue, pool.map(scan, queue)):
+                      if error == "timeout":
+                          timed_out += 1
+                          continue
                       done, total, failed = done + 1, total + n, failed + bool(error)
                       found += skills
                       if cut:
                           notes.append(f"{repos[key]['name']}: only the first 1500 SKILL.md files were read")
                       if done % 100 == 0:
                           print(f"  {done}/{len(queue)} done, {len(found)} matches", flush=True)
+              if timed_out:
+                  notes.append(f"Stopped early due to job time budget ({timed_out} repositories skipped)")
               rows = merge(found)
               report(rows, done - failed, failed, total)
-              if not rows:
-                  raise SystemExit("Nothing found. See the source table above.")
 
 
           if __name__ == "__main__":
               main()
 
       - name: Save results
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         run: |
           [ -d results ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add results
-          git diff --cached --quiet || { git commit -m "Update skill catalog" && git pull --rebase && git push; }
+          git add -A results
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Update skill catalog"
+          for attempt in 1 2 3; do
+            if git pull --rebase -X theirs && git push; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "Failed to push after 3 attempts." >&2
+          exit 1
